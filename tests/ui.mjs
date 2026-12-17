@@ -75,6 +75,7 @@ try {
       reset: true,
     };
     window.camera = state;
+    window.corruptFrame = true;
     const canvas = document.createElement("canvas");
     canvas.width = 1280;
     canvas.height = 720;
@@ -95,7 +96,22 @@ try {
             { width: 1920, height: 1080, fps: 60 },
           ];
         if (cmd === "settings") {
+          if (args.changes.length && window.rejectNext) {
+            window.rejectNext = false;
+            throw new Error("Camera rejected this request");
+          }
+          if (args.changes.length && window.stale) {
+            window.stale = false;
+            const old = structuredClone(state);
+            setTimeout(() => {
+              state.mode = args.changes[0].value;
+            }, 500);
+            return old;
+          }
+          if (args.changes.length && window.lag)
+            await new Promise((r) => setTimeout(r, window.lag));
           for (let { name, value } of args.changes) {
+            if (name === "flicker") window.flickerWrite = value;
             if (name in state.controls) state.controls[name].value = value;
             else state[name] = value;
           }
@@ -103,6 +119,10 @@ try {
         }
         if (cmd === "frame") {
           await new Promise((r) => setTimeout(r, 35));
+          if (window.corruptFrame) {
+            window.corruptFrame = false;
+            return [0xff, 0xd8, 0xff];
+          }
           return jpeg;
         }
       },
@@ -144,6 +164,115 @@ try {
   await page.reload();
   await page.getByLabel("Recall Desk").click();
   await page.waitForFunction(() => window.camera.controls.zoom.value === 110);
+  // The first read following a mode write may be stale for several frames.
+  await page.evaluate(() => (window.stale = true));
+  const ai = page.getByLabel("AI tracking", { exact: true });
+  await ai.click({ force: true });
+  assert(await ai.isChecked());
+  await page
+    .locator(".progress")
+    .filter({ hasText: "Switching mode" })
+    .waitFor();
+  assert(await ai.isChecked());
+  await page.waitForFunction(
+    () =>
+      window.camera.mode === 1 &&
+      !document.querySelector(".progress").textContent,
+  );
+  assert(await ai.isChecked());
+
+  await page.evaluate(() => (window.rejectNext = true));
+  await page.getByText("DeskView").click();
+  await page.getByRole("alert").filter({ hasText: "rejected" }).waitFor();
+  await page.waitForFunction(
+    () => document.querySelector('[aria-label="AI tracking"]').checked,
+  );
+  await page.getByLabel("Dismiss").click();
+
+  await page.evaluate(() => {
+    window.camera.mode = 0;
+    window.lag = 230;
+  });
+  await page.waitForFunction(
+    () => !document.querySelector('[aria-label="AI tracking"]').checked,
+  );
+  const plus = page.getByLabel("Zoom in", { exact: true });
+  for (let i = 0; i < 4; i++) await plus.click();
+  await page.getByText("1.5×", { exact: true }).waitFor();
+  await page.waitForFunction(() => window.camera.controls.zoom.value === 150);
+  await page.evaluate(() => {
+    window.lag = 0;
+  });
+  await page.getByLabel("Move right").click();
+  await page.waitForFunction(() => window.camera.controls.pan.value === 18000);
+  await page.getByLabel("Recenter").click();
+  await page.waitForFunction(() => window.camera.controls.pan.value === 0);
+  await page.getByLabel("Mirror preview", { exact: true }).click();
+  assert.equal(
+    await page.locator(".feed img").evaluate((el) => el.style.transform),
+    "scaleX(-1)",
+  );
+  await page.getByLabel("Expand preview").click();
+  await page.keyboard.press("Escape");
+  await page.getByLabel("Expand preview").waitFor();
+  await page.getByLabel("Edit preset 1").click();
+  await page.getByText("Delete", { exact: true }).click();
+  await page.getByLabel("Save position 1").waitFor();
+
+  await page.getByText("Image", { exact: true }).click();
+  await page.evaluate(() => {
+    const flicker = window.camera.controls.flicker;
+    flicker.value = flicker.default = 3;
+    flicker.choices = [0, 1, 2];
+    window.flickerWrite = null;
+  });
+  await page
+    .getByLabel("Auto Exposure", { exact: true })
+    .click({ force: true });
+  await page.waitForFunction(
+    () => window.camera.controls.exposureAuto.value === 1,
+  );
+  await page.locator(".flicker-note").waitFor();
+  await page.getByText("Reset all").click();
+  await page.waitForFunction(
+    () => window.camera.controls.exposureAuto.value === 3,
+  );
+  assert.equal(await page.evaluate(() => window.flickerWrite), null);
+  await page.evaluate(() => {
+    window.camera.autoFrame = true;
+    window.camera.target = null;
+    window.camera.mode = 7;
+  });
+  await page.getByText("Camera", { exact: true }).click();
+  await page.getByText("Auto frame", { exact: true }).waitFor();
+  assert(await ai.isChecked());
+  assert.equal(await page.getByText("Group", { exact: true }).count(), 0);
+  await page.getByText("Follow", { exact: true }).click({ force: true });
+  await page.waitForFunction(() => window.camera.mode === 1);
+  await page.keyboard.press("t");
+  await page.waitForFunction(() => window.camera.mode === 0);
+  await page.keyboard.press("f");
+  await page.getByLabel("Restore layout").waitFor();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("v");
+  await page.getByText("Preview off", { exact: true }).waitFor();
+  await page.keyboard.press("v");
+  await page.waitForSelector(".live");
+  await page.getByLabel("Preferences", { exact: true }).click();
+  await page
+    .getByRole("switch", { name: "Start preview when a camera connects" })
+    .click();
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await page.getByText("Preview off", { exact: true }).waitFor();
+  await page.getByText("Start preview", { exact: true }).first().click();
+  await page.waitForSelector(".live");
+  await page.keyboard.press("Shift+1");
+  await page.getByLabel("Recall Preset 1").waitFor();
+  await page.keyboard.press("ArrowUp");
+  await page.waitForFunction(() => window.camera.controls.tilt.value === 18000);
+  await page.keyboard.press("1");
+  await page.waitForFunction(() => window.camera.controls.tilt.value === 0);
   assert.deepEqual(errors, []);
   console.log("Simulated control tests passed");
 } finally {

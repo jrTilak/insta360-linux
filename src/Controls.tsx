@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import {
   Slider,
+  Loader,
   Switch,
   Tooltip,
   SegmentedControl,
@@ -34,6 +35,7 @@ import {
 } from "lucide-react";
 import {
   snap,
+  tracking as isTracking,
   autoValue,
   type Settings,
   type Control,
@@ -79,6 +81,7 @@ const modes = [
   [5, "Overhead", ScanLine],
 ] as const;
 type Props = {
+  pending: Patch;
   mirror?: boolean;
   state?: Settings;
   change: (patch: Patch) => void;
@@ -96,7 +99,7 @@ export function move(
   change({ [axis]: snap(c, c.value + direction * Math.max(c.step, amount)) });
 }
 
-function Gimbal({ state, change, mirror }: Props) {
+function Gimbal({ state, change, mirror, pending }: Props) {
   const c = state?.controls ?? {};
   const [drag, setDrag] = useState<number>();
   const z = c.zoom;
@@ -139,14 +142,23 @@ function Gimbal({ state, change, mirror }: Props) {
               onClick={home}
               disabled={!state?.reset && !c.pan && !c.tilt}
             >
-              <Scan size={16} />
+              {"pan" in pending || "tilt" in pending ? (
+                <Loader size={14} color="teal" />
+              ) : (
+                <Scan size={16} />
+              )}
             </button>
           </Tooltip>
         </div>
         <div className="zoom">
           <div className="between">
             <span className="row">
-              <ZoomIn size={16} /> Zoom
+              {"zoom" in pending ? (
+                <Loader size={14} color="teal" />
+              ) : (
+                <ZoomIn size={16} />
+              )}{" "}
+              Zoom
             </span>
             <output>{(zoom / 100).toFixed(1)}×</output>
           </div>
@@ -159,7 +171,6 @@ function Gimbal({ state, change, mirror }: Props) {
               <Minus size={15} />
             </button>
             <Slider
-              aria-label="Zoom"
               thumbLabel="Zoom"
               value={zoom}
               min={z?.min ?? 100}
@@ -218,8 +229,8 @@ function Framing({ value }: { value: number }) {
   );
 }
 
-export function CameraControls({ state, change, mirror }: Props) {
-  const tracking = state?.mode === 1;
+export function CameraControls({ state, change, mirror, pending }: Props) {
+  const tracking = isTracking(state?.mode);
   const available = state?.mode != null;
   return (
     <>
@@ -232,9 +243,14 @@ export function CameraControls({ state, change, mirror }: Props) {
               key={value}
               disabled={!available}
               aria-pressed={value === (tracking ? 0 : (state?.mode ?? 0))}
+              aria-busy={pending.mode === value}
               onClick={() => change({ mode: value })}
             >
-              <Icon size={22} strokeWidth={1.7} />
+              {pending.mode === value ? (
+                <Loader size={21} color="teal" />
+              ) : (
+                <Icon size={22} strokeWidth={1.7} />
+              )}
               {title}
             </button>
           ))}
@@ -242,7 +258,12 @@ export function CameraControls({ state, change, mirror }: Props) {
       </section>
       <section className="tracking">
         <div className="between">
-          <h3>AI tracking</h3>
+          <h3 className="row">
+            AI tracking
+            {("mode" in pending || "target" in pending) && (
+              <Loader size={14} color="teal" />
+            )}
+          </h3>
           <Switch
             aria-label="AI tracking"
             size="md"
@@ -252,6 +273,35 @@ export function CameraControls({ state, change, mirror }: Props) {
             onChange={(e) => change({ mode: e.currentTarget.checked ? 1 : 0 })}
           />
         </div>
+        {state?.autoFrame && (
+          <SegmentedControl
+            fullWidth
+            aria-label="Tracking behavior"
+            disabled={!tracking}
+            value={state.mode === 7 ? "7" : "1"}
+            onChange={(value) => change({ mode: Number(value) })}
+            data={[
+              {
+                value: "1",
+                label: (
+                  <span className="row">
+                    <UserRound size={15} />
+                    Follow
+                  </span>
+                ),
+              },
+              {
+                value: "7",
+                label: (
+                  <span className="row">
+                    <UsersRound size={16} />
+                    Auto frame
+                  </span>
+                ),
+              },
+            ]}
+          />
+        )}
         {(!state || state.target != null) && (
           <SegmentedControl
             fullWidth
@@ -293,7 +343,11 @@ export function CameraControls({ state, change, mirror }: Props) {
                   disabled={!tracking}
                   onClick={() => change({ framing: i + 1 })}
                 >
-                  <Framing value={i + 1} />
+                  {pending.framing === i + 1 ? (
+                    <Loader size={26} color="teal" />
+                  ) : (
+                    <Framing value={i + 1} />
+                  )}
                   {title}
                 </button>
               ))}
@@ -301,7 +355,7 @@ export function CameraControls({ state, change, mirror }: Props) {
           </>
         )}
       </section>
-      <Gimbal state={state} change={change} mirror={mirror} />
+      <Gimbal pending={pending} state={state} change={change} mirror={mirror} />
     </>
   );
 }
@@ -320,10 +374,12 @@ const imageFields: [string, string, LucideIcon, string?][] = [
 
 function Adjustment({
   field,
+  busy,
   c,
   automatic,
   change,
 }: {
+  busy: boolean;
   field: (typeof imageFields)[number];
   c?: Control;
   automatic?: Control;
@@ -345,7 +401,7 @@ function Adjustment({
     <div className="adjustment">
       <div className="between">
         <span className="row">
-          <Icon size={16} />
+          {busy ? <Loader size={14} color="teal" /> : <Icon size={16} />}
           {title}
         </span>
         <span className="row">
@@ -390,8 +446,10 @@ function Adjustment({
   );
 }
 
-export function ImageControls({ state, change }: Props) {
+export function ImageControls({ state, change, pending }: Props) {
   const c = state?.controls ?? {};
+  const flickerAutoReadOnly =
+    c.flicker?.value === 3 && !c.flicker.choices?.includes(3);
   const fields = imageFields.filter(
     ([key, , , auto]) => !state || c[key] || (auto && c[auto]),
   );
@@ -405,7 +463,8 @@ export function ImageControls({ state, change }: Props) {
       }
       if (c[key]) patch[key] = c[key].default;
     }
-    if (c.flicker) patch.flicker = c.flicker.default;
+    if (c.flicker?.choices?.includes(c.flicker.default))
+      patch.flicker = c.flicker.default;
     change(patch);
   }
   return (
@@ -424,6 +483,7 @@ export function ImageControls({ state, change }: Props) {
       {fields.map((field) => (
         <Adjustment
           key={field[0]}
+          busy={field[0] in pending || (!!field[3] && field[3] in pending)}
           field={field}
           c={c[field[0]]}
           automatic={field[3] ? c[field[3]] : undefined}
@@ -432,17 +492,30 @@ export function ImageControls({ state, change }: Props) {
       ))}
       {c.flicker && (
         <div className="adjustment">
-          Anti-flicker
+          <div className="between">
+            Anti-flicker{" "}
+            {"flicker" in pending ? <Loader size={14} color="teal" /> : null}
+          </div>
           <SegmentedControl
             fullWidth
             aria-label="Anti-flicker"
             value={String(c.flicker.value)}
             onChange={(value) => change({ flicker: Number(value) })}
-            data={(c.flicker.choices ?? []).map((value) => ({
+            data={[
+              ...(c.flicker.choices ?? []),
+              ...(flickerAutoReadOnly ? [3] : []),
+            ].map((value) => ({
+              disabled: value === 3 && flickerAutoReadOnly,
               value: String(value),
               label: ["Off", "50 Hz", "60 Hz", "Auto"][value],
             }))}
           />
+          {flickerAutoReadOnly && (
+            <p className="flicker-note">
+              This driver can’t restore Auto after you switch to a manual
+              frequency.
+            </p>
+          )}
         </div>
       )}
       {!fields.length && !c.flicker && <p>No image controls available.</p>}

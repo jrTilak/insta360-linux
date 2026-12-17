@@ -73,18 +73,25 @@ pub fn cameras() -> Vec<Device> {
     cameras
 }
 
-pub struct Camera(File);
+pub struct Camera {
+    file: File,
+    link2: bool,
+}
 
 pub fn open(id: &str) -> Result<Camera> {
-    if !cameras().iter().any(|camera| camera.id == id) {
-        return Err("Insta360 Link disconnected".into());
-    }
+    let device = cameras()
+        .into_iter()
+        .find(|camera| camera.id == id)
+        .ok_or("Insta360 Link disconnected")?;
     OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(Path::new("/dev").join(id))
-        .map(Camera)
+        .map(|file| Camera {
+            file,
+            link2: device.key.starts_with("4c04-"),
+        })
         .map_err(|err| err.to_string())
 }
 
@@ -143,12 +150,24 @@ pub struct Settings {
     framing: Option<u8>,
     target: Option<u8>,
     reset: bool,
+    #[serde(rename = "autoFrame")]
+    auto_frame: bool,
 }
 
 #[derive(Deserialize)]
 pub struct Change {
     name: String,
     value: i32,
+}
+
+impl Change {
+    pub fn settle_ms(&self) -> u64 {
+        match (self.name.as_str(), self.value) {
+            ("mode", 5 | 6) => 750,
+            ("mode", _) => 350,
+            _ => 105,
+        }
+    }
 }
 
 fn mode_bytes(value: i32) -> Result<[u8; 2]> {
@@ -162,9 +181,35 @@ fn mode_bytes(value: i32) -> Result<[u8; 2]> {
     }
 }
 
+// Link 2 uses distinct request and response layouts. 3610 keeps an axis
+// fixed, and DeskView uses a signed host pitch in tenths of a degree.
+// See https://github.com/janszafranski/link2ctl/blob/main/PROTOCOL.md
+fn link2_mode(value: i32) -> Result<[u8; 56]> {
+    let mut bytes = [0; 56];
+    bytes[0] = match value {
+        1 => 2, // tracking is requested as 2 and acknowledged as 1
+        7 => 7, // automatic framing
+        _ => mode_bytes(value)?[0],
+    };
+    for start in [38, 42, 46] {
+        bytes[start..start + 4].copy_from_slice(&3610_i32.to_le_bytes());
+    }
+    bytes[52..54].copy_from_slice(&(-450_i16).to_le_bytes());
+    Ok(bytes)
+}
+
+fn decode_axes(raw: &[u8]) -> Result<[i32; 2]> {
+    let packed: &[u8; 8] = raw.try_into().map_err(|_| "Unexpected gimbal data")?;
+    let (tilt, pan) = packed.split_at(4);
+    Ok([
+        i32::from_le_bytes(pan.try_into().unwrap()),
+        i32::from_le_bytes(tilt.try_into().unwrap()),
+    ])
+}
+
 impl Camera {
     fn fd(&self) -> i32 {
-        self.0.as_raw_fd()
+        self.file.as_raw_fd()
     }
 
     pub fn formats(&self) -> Vec<Format> {
@@ -254,30 +299,128 @@ impl Camera {
         self.xu(9, selector, 1, &mut buf)
     }
 
+    fn writable(&self, unit: u8, selector: u8) -> bool {
+        let mut flags = [0];
+        self.xu(unit, selector, 0x86, &mut flags).is_ok() && flags[0] & 2 != 0
+    }
+
+    fn axes(&self) -> Result<[i32; 2]> {
+        // Standard pan/tilt on the Link 2 may return garbage even while
+        // streaming. Selector 26 reports actual tilt then pan in arcseconds.
+        let [pan, tilt] = decode_axes(&self.read(9, 26)?)?;
+        if pan.unsigned_abs() > 522000 || !(-324000..=360000).contains(&tilt) {
+            return Err("Camera position is unavailable".into());
+        }
+        Ok([pan, tilt])
+    }
+
     pub fn settings(&self) -> Settings {
+        let mut controls: BTreeMap<_, _> = CONTROLS
+            .iter()
+            .filter_map(|&(name, id)| self.control(id).ok().map(|ctrl| (name, ctrl)))
+            .filter(|(_, ctrl)| {
+                (ctrl.min..=ctrl.max).contains(&ctrl.value) || !ctrl.choices.is_empty()
+            })
+            .collect();
+        let view = self.read(9, 2).ok();
+        let mode = view.as_ref().map(|bytes| match bytes[0] {
+            2 if self.link2 => 1,
+            v => v,
+        });
+        if self.link2 {
+            // The standard zoom value can stay at 100 when DeskView has
+            // already zoomed in. The live record also tracks automatic zoom.
+            if let (Some(raw), Some(zoom)) = (
+                view.as_ref().and_then(|b| b.get(50..54)),
+                controls.get_mut("zoom"),
+            ) {
+                let value = i32::from_le_bytes(raw.try_into().unwrap());
+                if zoom.accepts(value) {
+                    // The Link 2 accepts arbitrary percentages through V4L2
+                    // but the actual view changes only in tenths.
+                    zoom.step = 10;
+                    zoom.value = value;
+                }
+            }
+            if let Ok([pan, tilt]) = self.axes() {
+                for (name, value, min, max) in [
+                    ("pan", pan, -522000, 522000),
+                    ("tilt", tilt, -324000, 360000),
+                ] {
+                    controls.insert(
+                        name,
+                        Control {
+                            value,
+                            min,
+                            max,
+                            default: 0,
+                            step: 360,
+                            choices: vec![],
+                        },
+                    );
+                }
+            }
+        }
         Settings {
-            controls: CONTROLS
-                .iter()
-                .filter_map(|&(name, id)| self.control(id).ok().map(|ctrl| (name, ctrl)))
-                .collect(),
-            mode: self.read(9, 2).ok().map(|b| b[0]),
+            controls,
+            mode,
             framing: self.read(9, 19).ok().map(|b| b[0]),
-            target: self.read(10, 1).ok().and_then(|b| b.get(4).copied()),
-            reset: self.length(9, 14).is_ok(),
+            // On a Link 2 this is a read-only status counter, not a switch.
+            target: if !self.link2 && self.writable(10, 1) {
+                self.read(10, 1)
+                    .ok()
+                    .and_then(|b| b.get(4).copied())
+                    .filter(|v| *v <= 1)
+            } else {
+                None
+            },
+            reset: !self.link2 && self.writable(9, 14),
+            auto_frame: self.link2,
         }
     }
 
-    pub fn apply(&self, change: Change) -> Result<()> {
+    pub fn apply(&self, changes: Vec<Change>) -> Result<()> {
+        let mut axes = None;
+        for change in changes {
+            if self.link2 && matches!(change.name.as_str(), "pan" | "tilt") {
+                let pair = match &mut axes {
+                    Some(pair) => pair,
+                    None => axes.insert(self.axes()?),
+                };
+                let axis = usize::from(change.name == "tilt");
+                let v = change.value;
+                if v % 360 != 0
+                    || (axis == 0 && v.unsigned_abs() > 522000)
+                    || (axis == 1 && !(-324000..=360000).contains(&v))
+                {
+                    return Err("Invalid camera position".into());
+                }
+                pair[axis] = v;
+            } else {
+                self.apply_one(change)?;
+            }
+        }
+        if let Some([pan, tilt]) = axes {
+            let mut buf = [0; 8];
+            buf[..4].copy_from_slice(&tilt.to_le_bytes());
+            buf[4..].copy_from_slice(&pan.to_le_bytes());
+            self.xu(9, 26, 1, &mut buf)?;
+        }
+        Ok(())
+    }
+
+    fn apply_one(&self, change: Change) -> Result<()> {
         let v = change.value;
         match change.name.as_str() {
+            "mode" if self.link2 => self.xu(9, 2, 1, &mut link2_mode(v)?),
             "mode" => self.write(2, &mode_bytes(v)?),
             "framing" if (1..=3).contains(&v) => self.write(19, &[v as u8]),
-            "target" if (0..=1).contains(&v) => {
+            "target" if !self.link2 && self.writable(10, 1) && (0..=1).contains(&v) => {
                 let mut buf = self.read(10, 1)?;
                 *buf.get_mut(4).ok_or("Group tracking unavailable")? = v as u8;
                 self.xu(10, 1, 1, &mut buf)
             }
-            "reset" => self.write(14, &[1]),
+            "reset" if !self.link2 => self.write(14, &[1]),
             name => {
                 let (_, id) = CONTROLS
                     .iter()
@@ -339,6 +482,18 @@ impl Drop for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn link2_commands() {
+        let data = link2_mode(1).unwrap();
+        assert_eq!(data[0], 2);
+        assert_eq!(&data[38..42], &3610_i32.to_le_bytes());
+        assert_eq!(&link2_mode(6).unwrap()[52..54], &(-450_i16).to_le_bytes());
+        assert_eq!(link2_mode(7).unwrap()[0], 7);
+        assert!(link2_mode(17).is_err());
+        let raw = [(-144360_i32).to_le_bytes(), 39240_i32.to_le_bytes()].concat();
+        assert_eq!(decode_axes(&raw).unwrap(), [39240, -144360]);
+        assert!(decode_axes(&raw[..6]).is_err());
+    }
     #[test]
     fn only_link_cameras() {
         assert!(is_link("2e1a", "Insta360 Link 2"));

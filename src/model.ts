@@ -15,6 +15,7 @@ export type Settings = {
   framing: number | null;
   target: number | null;
   reset: boolean;
+  autoFrame?: boolean;
 };
 export type Patch = Record<string, number>;
 export type Preset = { position: Patch; title: string };
@@ -53,4 +54,44 @@ export function preferredFormat(formats: Format[], preference: string | null) {
     ) ??
     formats[0]
   );
+}
+
+// An in-flight request is shown immediately. A response from an earlier
+// command must not briefly overwrite a newer click on the same control.
+export function project(state: Settings | undefined, patch: Patch) {
+  if (!state) return;
+  const next = { ...state, controls: { ...state.controls } };
+  for (const [name, value] of Object.entries(patch)) {
+    if (name === "mode" || name === "target" || name === "framing")
+      next[name] = value;
+    else if (next.controls[name])
+      next.controls[name] = { ...next.controls[name], value };
+  }
+  return next;
+}
+
+export function confirmed(state: Settings, patch: Patch) {
+  // The firmware can acknowledge a mode before the gimbal parks.
+  if (
+    state.autoFrame &&
+    state.controls.tilt &&
+    (patch.mode === 5 || patch.mode === 6)
+  ) {
+    const angle = patch.mode === 5 ? -324000 : -162000;
+    if (Math.abs(state.controls.tilt.value - angle) > 3600) return false;
+  }
+  return Object.entries(patch).every(([name, value]) => {
+    if (name === "reset") return true;
+    if (name === "mode" || name === "framing" || name === "target")
+      return state[name] === value;
+    const c = state.controls[name];
+    if (!c) return false;
+    if (name === "pan" || name === "tilt")
+      return Math.abs(c.value - value) < c.step / 2;
+    return c.value === value;
+  });
+}
+
+export function tracking(mode?: number | null) {
+  return mode === 1 || mode === 7;
 }

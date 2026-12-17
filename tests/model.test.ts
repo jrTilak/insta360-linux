@@ -1,6 +1,10 @@
 import { test, expect } from "bun:test";
 import {
   snap,
+  confirmed,
+  project,
+  tracking,
+  type Settings,
   preferredFormat,
   formatLabel,
   autoValue,
@@ -27,4 +31,39 @@ test("stored resolution is only selected when available", () => {
   expect(preferredFormat([hd, full], formatLabel(full))).toEqual(full);
   expect(preferredFormat([hd], formatLabel(full))).toEqual(hd);
   expect(preferredFormat([], null)).toBeUndefined();
+});
+
+const device: Settings = {
+  controls: { pan, tilt: { ...pan, value: 0 } },
+  mode: 0,
+  target: null,
+  framing: 2,
+  autoFrame: true,
+  reset: false,
+};
+test("pending edits stay visible without mutating confirmed state", () => {
+  const planned = project(device, { mode: 1, pan: 0 });
+  expect(planned?.mode).toBe(1);
+  expect(planned?.controls.pan?.value).toBe(0);
+  expect(device.controls.pan?.value).toBe(3600);
+  expect(device.mode).toBe(0);
+  expect(confirmed(device, { mode: 1 })).toBeFalse();
+  expect(confirmed({ ...device, mode: 255 }, { mode: 1 })).toBeFalse();
+  expect(tracking(7)).toBeTrue();
+});
+test("a mode change waits for the actual gimbal position", () => {
+  const state = { ...device, mode: 5 };
+  expect(confirmed(state, { mode: 5 })).toBeFalse();
+  expect(
+    confirmed(
+      { ...state, controls: { tilt: { ...pan, value: -324000 } } },
+      { mode: 5 },
+    ),
+  ).toBeTrue();
+});
+test("a previous position one step away does not confirm a small move", () => {
+  expect(confirmed(device, { pan: 0 })).toBeFalse();
+  expect(confirmed(device, { pan: 3600 })).toBeTrue();
+  const tilt = { ...pan, step: 360, value: 360 };
+  expect(confirmed({ ...device, controls: { tilt } }, { tilt: 0 })).toBeFalse();
 });

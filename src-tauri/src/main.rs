@@ -1,12 +1,12 @@
 mod camera;
 use camera::{cameras, open, Change, Device, Format, Preview, Result, Settings};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{ipc::Response, State};
 
 #[derive(Default)]
 struct Session {
     preview: Mutex<Option<(u32, Preview)>>,
-    controls: Mutex<()>,
+    controls: Arc<Mutex<()>>,
 }
 
 #[tauri::command]
@@ -21,12 +21,20 @@ async fn formats(id: String) -> Result<Vec<Format>> {
 
 #[tauri::command]
 async fn settings(id: String, changes: Vec<Change>, state: State<'_, Session>) -> Result<Settings> {
-    let _guard = state.controls.lock().map_err(|_| "Controls unavailable")?;
-    let camera = open(&id)?;
-    for change in changes {
-        camera.apply(change)?;
-    }
-    Ok(camera.settings())
+    let controls = Arc::clone(&state.controls);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = controls.lock().map_err(|_| "Controls unavailable")?;
+        let camera = open(&id)?;
+        if let Some(ms) = changes.iter().map(Change::settle_ms).max() {
+            camera.apply(changes)?;
+            // An immediate read can return the previous state. Keep USB waits
+            // off both the UI thread and the video frame worker.
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        Ok(camera.settings())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -30,7 +30,7 @@ import {
   Focus,
 } from "lucide-react";
 import { useCamera, useDevices, usePreview } from "./hooks";
-import { formatLabel, position, snap, type Preset } from "./model";
+import { formatLabel, position, snap, tracking, type Preset } from "./model";
 import { CameraControls, ImageControls, Tool, move } from "./Controls";
 
 function useOption(key: string, initial = false) {
@@ -69,6 +69,9 @@ function Workspace({
     selectFormat,
     change,
     readPosition,
+    pending,
+    busy,
+    searching,
     load,
     loading,
     error,
@@ -109,26 +112,46 @@ function Workspace({
       setError("Couldn't save preset. Check available storage.");
     }
   }
+  const [slot, setSlot] = useState<number>();
+  const [progress, setProgress] = useState(false);
+  useEffect(() => {
+    if (!busy) {
+      setProgress(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setProgress(true), 160);
+    return () => window.clearTimeout(timer);
+  }, [busy]);
   async function save(index: number) {
-    if (!canSave) return;
-    try {
-      const current = position(await readPosition());
+    if (!canSave || slot !== undefined) return;
+    setSlot(index);
+    await readPosition((controls) => {
+      const current = position(controls);
       if (!Object.keys(current).length) throw new Error("Position unavailable");
       update(index, {
-        title: presets[index]?.title ?? "Preset " + (index + 1),
+        title: stored.current[index]?.title ?? "Preset " + (index + 1),
         position: current,
       });
-    } catch (e) {
-      setError(String(e));
-    }
+    });
+    setSlot(undefined);
   }
-  function recall(preset: Preset) {
+  async function recall(preset: Preset) {
+    if (slot !== undefined) return;
+    setSlot(presets.indexOf(preset));
     const patch: Record<string, number> = {};
     for (const [key, value] of Object.entries(preset.position)) {
       const c = controls[key];
+      if (c && (value < c.min || value > c.max)) {
+        setSlot(undefined);
+        setError(
+          "This preset contains an invalid position. Update it before recalling.",
+        );
+        return;
+      }
       if (c) patch[key] = snap(c, value);
     }
-    change(patch);
+    await change(patch, "Recalling position");
+    setSlot(undefined);
   }
   function retry() {
     if (!camera) {
@@ -177,7 +200,7 @@ function Workspace({
       if (e.key === "Escape") expand(false);
       if (
         (e.target as HTMLElement)?.closest(
-          'input,textarea,[role="slider"],[role="menuitem"],[role="tab"],[contenteditable]',
+          'input[type="text"],textarea,[role="menuitem"],[contenteditable]',
         )
       )
         return;
@@ -192,7 +215,14 @@ function Workspace({
       if (!camera) return;
       if (k === "v") setEnabled(!enabled);
       if (k === "t" && settings?.mode != null && !e.repeat)
-        change({ mode: settings.mode === 1 ? 0 : 1 });
+        change({ mode: tracking(settings.mode) ? 0 : 1 });
+      if (
+        k.startsWith("arrow") &&
+        (e.target as HTMLElement)?.closest(
+          '[role="tab"],.mantine-Slider-root,input[type="radio"]',
+        )
+      )
+        return;
       if (k === "arrowleft" || k === "arrowright")
         move(
           controls,
@@ -376,6 +406,16 @@ function Workspace({
                 )}
                 {enabled && format ? "Stop preview" : "Start preview"}
               </button>
+              <span className="progress" role="status" aria-live="polite">
+                {progress && busy ? (
+                  <>
+                    <Loader size={14} color="teal" />
+                    {busy}…
+                  </>
+                ) : searching && tracking(settings?.mode) ? (
+                  "Looking for a person…"
+                ) : null}
+              </span>
               <div className="spacer" />
               <Tool
                 label="Mirror preview"
@@ -399,13 +439,20 @@ function Workspace({
               {presets.map((p, i) => (
                 <div className={"slot" + (p ? " saved" : "")} key={i}>
                   <button
-                    disabled={!canSave}
+                    disabled={!canSave || slot !== undefined}
+                    aria-busy={slot === i}
                     onClick={() => (p ? recall(p) : save(i))}
                     aria-label={
                       p ? "Recall " + p.title : "Save position " + (i + 1)
                     }
                   >
-                    {p ? <Focus size={21} /> : <Plus size={20} />}
+                    {slot === i ? (
+                      <Loader size={18} color="teal" />
+                    ) : p ? (
+                      <Focus size={21} />
+                    ) : (
+                      <Plus size={20} />
+                    )}
                     <span>{p?.title ?? "Preset " + (i + 1)}</span>
                   </button>
                   {p && (
@@ -413,6 +460,7 @@ function Workspace({
                       <Menu.Target>
                         <button
                           className="more"
+                          disabled={slot !== undefined}
                           aria-label={"Edit preset " + (i + 1)}
                         >
                           <Ellipsis size={15} />
@@ -462,15 +510,20 @@ function Workspace({
             </Tabs.Tab>
           </Tabs.List>
           <Tabs.Panel value="camera">
-            <CameraControls mirror={mirror} state={settings} change={change} />
+            <CameraControls
+              pending={pending}
+              mirror={mirror}
+              state={settings}
+              change={change}
+            />
           </Tabs.Panel>
           <Tabs.Panel value="image">
-            <ImageControls state={settings} change={change} />
+            <ImageControls pending={pending} state={settings} change={change} />
           </Tabs.Panel>
         </Tabs>
       </main>
       {settings && error && (
-        <div role="status" className="toast">
+        <div role="alert" className="toast">
           {error}
           <Tool
             label="Dismiss"
